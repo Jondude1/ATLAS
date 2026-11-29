@@ -353,7 +353,7 @@ object Hermes {
     /** Blocking; agent runs can take minutes. Throws on failure. */
     fun ask(task: String): String = post(requestBody(null, listOf("user" to task)), 240_000, null)
 
-    /** Conversation tier, same contract as Local.chat: blocking, throws on failure, returns the trimmed reply. */
+    /** Conversation tier: blocking, throws on failure, returns the trimmed reply. */
     fun chat(system: String, messages: List<Pair<String, String>>, timeoutMs: Int = 60_000, connectTimeoutMs: Int = 3_000): String =
         post(requestBody(system, messages), timeoutMs, connectTimeoutMs)
 }

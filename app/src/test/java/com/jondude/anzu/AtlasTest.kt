@@ -688,22 +688,22 @@ class AtlasTest {
     }
 
     @Test
-    fun localModelDefaultsToAtlasAndMigratesOnce() {
+    fun hermesOnlyMigrationClearsOllamaOnce() {
         val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
-        assertEquals("atlas:14b", Prefs.ollamaModel)
-        // the old default moves over, once
-        Prefs.sp.edit().clear().putString("ollamaModel", "qwen3:14b-ha").commit()
+        // an existing install still carrying the old Ollama lane
+        Prefs.sp.edit().clear().putString("ollamaUrl", "http://100.65.202.81:11434").putString("ollamaModel", "atlas:14b").commit()
         Prefs.init(ctx)
-        assertEquals("atlas:14b", Prefs.ollamaModel)
-        assertTrue(Prefs.sp.getBoolean("atlasModelV1", false))
-        // typed back in by hand afterwards, it stays
-        Prefs.ollamaModel = "qwen3:14b-ha"
+        assertEquals("", Prefs.ollamaUrl)
+        assertEquals("", Prefs.ollamaModel)
+        assertTrue(Prefs.sp.getBoolean("hermesOnlyV1", false))
+        // one-shot: a later init does not touch a value set afterwards
+        Prefs.ollamaModel = "x"
         Prefs.init(ctx)
-        assertEquals("qwen3:14b-ha", Prefs.ollamaModel)
-        // a custom model is never touched
-        Prefs.sp.edit().clear().putString("ollamaModel", "llama3:8b").commit()
-        Prefs.init(ctx)
-        assertEquals("llama3:8b", Prefs.ollamaModel)
+        assertEquals("x", Prefs.ollamaModel)
+        // fresh defaults are empty too
+        Prefs.sp.edit().clear().commit()
+        assertEquals("", Prefs.ollamaUrl)
+        assertEquals("", Prefs.ollamaModel)
     }
 
     // ---------- updater / usage ----------

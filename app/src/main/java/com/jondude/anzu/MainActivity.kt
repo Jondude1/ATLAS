@@ -493,7 +493,7 @@ private val settingsIndex: Map<String, Pair<ImageVector, String>> = mapOf(
     "Systems" to (Icons.Filled.Share to "Every service on Obelisk, Athena and the house, checked live"),
     "Skills Marketplace" to (Icons.Filled.Add to "Browse and install Hermes skills from the Skills Hub"),
     "Hermes and your vault" to (Icons.Filled.Build to "Hand-offs to Hermes, Obsidian"),
-    "Obelisk and local models" to (Icons.Filled.Lock to "Your own server and models"),
+    "Obelisk" to (Icons.Filled.Lock to "Your own server"),
     "App" to (Icons.Filled.Info to "Version, updates, usage")
 )
 
@@ -1982,7 +1982,7 @@ fun SettingsScreen(onDiagnostics: () -> Unit = {}) {
             Text("${Prefs.name} hands bigger, tool-heavy jobs to Hermes through the hub on Obelisk, then reports back.", color = Muted, fontSize = 13.sp)
             // Hardwired 2026-11-20: address and model are built in, not editable — an edit
             // here could only break the tailnet hardwiring. The key is never typed either;
-            // the hub provisions it (Settings → Obelisk and local models → Hub token).
+            // the hub provisions it (Settings → Obelisk → Hub token).
             Text("Hermes: built in — Athena via Tailscale (${HERMES_URL.removePrefix("http://")})", color = Cream, fontSize = 15.sp)
             Text("Model: ${Prefs.hermesModel} (built in)", color = Muted, fontSize = 13.sp)
             Text(
@@ -2014,13 +2014,10 @@ fun SettingsScreen(onDiagnostics: () -> Unit = {}) {
             }
         }
 
-        Section("Obelisk and local models") {
+        Section("Obelisk") {
             Text("Hub: $OBELISK_HUB (built in)", fontSize = 14.sp)
             PrefField("Hub token, if you set one", Prefs.hubToken, secret = true) { Prefs.hubToken = it.trim() }
             Text("Your apps report to the hub, its local model digests everything for free, and ${Prefs.name} only reads a short brief. It also logs every exchange to your vault. The server is in the repo under obelisk/.", color = Muted, fontSize = 12.sp)
-            Text("Ollama: $OLLAMA (built in)", fontSize = 14.sp)
-            PrefField("Ollama model", Prefs.ollamaModel) { Prefs.ollamaModel = it.trim() }
-            ToggleRow("Use the local model for small talk", "Unprompted remarks cost nothing; falls back to Claude if the node is unreachable", Prefs.localSmallTalk) { Prefs.localSmallTalk = it }
         }
 
         Section("App") {

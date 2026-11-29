@@ -3,7 +3,6 @@ package com.jondude.anzu.assist
 import com.jondude.anzu.ATHENA
 import com.jondude.anzu.HELIOS_RELAY
 import com.jondude.anzu.OBELISK_HUB
-import com.jondude.anzu.OLLAMA
 import com.jondude.anzu.Prefs
 import com.jondude.anzu.tailnet
 import kotlinx.coroutines.Dispatchers
@@ -70,11 +69,9 @@ object Links {
     private fun targets(): List<Pair<Target, suspend () -> Result>> {
         val ha = Prefs.haUrl.trim()
         val hub = Prefs.obeliskUrl.trim().trimEnd('/') + "/atlas/status"
-        val ollama = Prefs.ollamaUrl.trim().trimEnd('/') + "/api/tags"
         return listOf(
             Target("ha", "Home Assistant", ha).let { it to suspend { http(it, ha, anyAnswer = true) } },
             Target("hub", "Obelisk hub", hub).let { it to suspend { http(it, hub, anyAnswer = false) } },
-            Target("ollama", "Ollama", ollama).let { it to suspend { http(it, ollama, anyAnswer = false) } },
             Target("athena", "Athena", ATHENA).let { it to suspend { tcp(it, ATHENA, 8096) } },
             Target("relay", "Helios relay", HELIOS_RELAY).let { it to suspend { http(it, HELIOS_RELAY, anyAnswer = true) } }
         )
@@ -92,7 +89,7 @@ object Links {
         }
     }
 
-    /** HTTP: any answer proves the link. With [anyAnswer] false (hub, Ollama) a 4xx/5xx is flagged HTTP_ERROR. */
+    /** HTTP: any answer proves the link. With [anyAnswer] false (hub) a 4xx/5xx is flagged HTTP_ERROR. */
     private fun http(t: Target, url: String, anyAnswer: Boolean): Result {
         val start = System.nanoTime()
         return try {

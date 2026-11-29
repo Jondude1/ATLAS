@@ -3,6 +3,8 @@ package com.jondude.anzu.assist
 import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.provider.CalendarContract
 import com.jondude.anzu.Glasses
 import com.jondude.anzu.Motion
@@ -12,6 +14,8 @@ import com.jondude.anzu.When
 import com.jondude.anzu.Prefs
 import com.jondude.anzu.Speaker
 import com.jondude.anzu.Store
+import com.jondude.anzu.overlay.HoloCards
+import com.jondude.anzu.overlay.TileManager
 import com.jondude.anzu.has
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -152,6 +156,36 @@ object HomeAssistant {
     fun states(): JSONArray? = try {
         val (code, body) = Net.get(base() + "/api/states", auth(), 15_000)
         if (code in 200..299) JSONArray(body) else null
+    } catch (e: Exception) {
+        null
+    }
+
+    /** One camera Home Assistant reports: its entity id and the name Jon knows it by. */
+    data class HaCamera(val entityId: String, val name: String)
+
+    /** Every camera.* entity HA reports, named by friendly name. Empty when HA is unset or unreachable. Blocking. */
+    fun cameras(): List<HaCamera> {
+        if (!configured()) return emptyList()
+        val arr = states() ?: return emptyList()
+        val out = ArrayList<HaCamera>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("entity_id")
+            if (!id.startsWith("camera.")) continue
+            val name = o.optJSONObject("attributes")?.optString("friendly_name")?.trim().orEmpty()
+                .ifBlank { id.substringAfter('.').replace('_', ' ').replaceFirstChar { it.uppercase() } }
+            out.add(HaCamera(id, name))
+        }
+        return out
+    }
+
+    /**
+     * A still from one camera via HA's camera proxy. Blocking; null on any failure.
+     * These are refreshed snapshots, and the tile layer labels them as such — never "live".
+     */
+    fun cameraSnapshot(entityId: String): Bitmap? = try {
+        val (code, bytes) = Net.requestBytes("GET", base() + "/api/camera_proxy/" + entityId, auth(), null, 10_000)
+        if (code in 200..299 && bytes.isNotEmpty()) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
     } catch (e: Exception) {
         null
     }
@@ -376,24 +410,6 @@ object Obelisk {
         if (code in 200..299) System.currentTimeMillis() - t else -1
     } catch (e: Exception) {
         -1
-    }
-}
-
-/** Local model tier: an Ollama endpoint (e.g. on Obelisk over Tailscale). */
-object Local {
-    fun configured(): Boolean = Prefs.ollamaUrl.isNotBlank()
-
-    /** Blocking chat with plain-string messages. Throws on failure. */
-    fun chat(system: String, messages: List<Pair<String, String>>, timeoutMs: Int = 45_000, connectTimeoutMs: Int = 8_000): String {
-        val arr = JSONArray().put(JSONObject().put("role", "system").put("content", system))
-        messages.forEach { (role, content) -> arr.put(JSONObject().put("role", role).put("content", content)) }
-        val (code, body) = Net.postJson(
-            Prefs.ollamaUrl.trim().trimEnd('/') + "/api/chat", emptyMap(),
-            JSONObject().put("model", Prefs.ollamaModel.trim()).put("messages", arr).put("stream", false).put("keep_alive", "30m").toString(),
-            timeoutMs, connectTimeoutMs
-        )
-        if (code !in 200..299) throw RuntimeException("Ollama $code")
-        return JSONObject(body).optJSONObject("message")?.optString("content")?.trim().orEmpty()
     }
 }
 
@@ -703,7 +719,7 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
             a.put(tool("ask_helios", "Pass a message or question to Helios. It's delivered through the hub and Helios answers on its next check, not instantly; tell Jon that.",
                 JSONObject().put("message", str("What to tell or ask Helios, in full.")), listOf("message")))
         }
-        a.put(tool("service_status", "Whether Jon's self-hosted services are up, checked live over his tailnet: the hub, Ollama and HomeAgent on Obelisk, Home Assistant, and on Athena Jellyfin, Audiobookshelf, Frigate, Jellyseerr, Overseerr, Nextcloud, Node-RED, ESPHome, Radarr, Sonarr, Lidarr, Prowlarr, LazyLibrarian. Leave name empty to check all.",
+        a.put(tool("service_status", "Whether Jon's self-hosted services are up, checked live over his tailnet: the hub and HomeAgent on Obelisk, Home Assistant, and on Athena Jellyfin, Audiobookshelf, Frigate, Jellyseerr, Overseerr, Nextcloud, Node-RED, ESPHome, Radarr, Sonarr, Lidarr, Prowlarr, LazyLibrarian. Leave name empty to check all.",
             JSONObject().put("name", str("One service to check, or empty for all.")), emptyList()))
         if (Hub.configured()) {
             a.put(tool("athena_run", "Run one command on Athena (Windows; PowerShell or cmd, and docker). Always asks Jon first. Use for things like restarting a container (docker restart jellyfin), checking logs (docker logs --tail 20 sonarr) or disk space. Report the gist of the output in a sentence, not the raw text.",
@@ -791,7 +807,6 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
             val ms = HomeAssistant.pingMs()
             append(if (ms >= 0) "Home Assistant reachable, $ms milliseconds. " else "Home Assistant unreachable. ")
         }
-        if (Local.configured()) append("Local model tier configured. ")
         append(BrainHealth.describe())
         append(
             when {
@@ -1508,6 +1523,177 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
         }
     }
 
+    /**
+     * The "put it up" asks (v1.2.18): a matched show-ask becomes an overlay tile and a
+     * short spoken confirmation; anything else returns null and the ask flows to the
+     * model exactly as before. Blocking (HA / hub fetches) — reply() runs on IO.
+     * Only real data is ever put up: a missing source gets an honest tile or line.
+     */
+    private fun putUpAsk(ctx: Context, userText: String): String? {
+        // Tile-control phrases first (v1.2.19): they command the tiles already up and
+        // don't start with a show verb ("keep that up", "clear the screen").
+        when (PutUpIntents.matchControl(userText)) {
+            PutUpIntents.Result.Pin -> {
+                val title = TileManager.pinActive()
+                return if (title != null) "Pinned — $title stays up until you unpin it."
+                else if (TileManager.state().visible.isEmpty()) "Nothing's up to pin."
+                else "That one's not pinned."
+            }
+            PutUpIntents.Result.Unpin -> {
+                return if (TileManager.unpinActive()) "Unpinned."
+                else "Nothing pinned is up right now."
+            }
+            PutUpIntents.Result.Grow -> {
+                return if (TileManager.growActive()) "Bigger."
+                else "Nothing's up to make bigger."
+            }
+            PutUpIntents.Result.Shrink -> {
+                // Only intercept when something is actually grown; otherwise the
+                // phrase belongs to the model conversation, untouched.
+                if (TileManager.state().grownId != null) {
+                    TileManager.shrink()
+                    return "Back to normal size."
+                }
+                return null
+            }
+            PutUpIntents.Result.ClearAll -> {
+                val before = TileManager.state()
+                TileManager.clearAll()
+                val kept = TileManager.state().visible
+                return when {
+                    before.total == 0 -> "Nothing's up to clear."
+                    kept.isNotEmpty() -> "Cleared — the pinned ${if (kept.size == 1) "tile stays" else "tiles stay"} up."
+                    else -> "Cleared."
+                }
+            }
+            else -> {}
+        }
+        if (!PutUpIntents.mightMatch(userText)) return null
+        val cams = HomeAssistant.cameras()
+        // Multi put-up in one breath (v1.2.19): each part becomes a tile in ONE action;
+        // what couldn't be put up is named back, never silently dropped.
+        (PutUpIntents.matchMulti(userText, cams.map { it.name }) as? PutUpIntents.Result.Multi)?.let { multi ->
+            val said = ArrayList<String>()
+            for (part in multi.parts) handlePutUp(ctx, part, cams)?.let { said += it }
+            for (seg in multi.unresolved) {
+                said += "Couldn't put up \"$seg\" — nothing connected for that yet."
+            }
+            return said.joinToString(" ")
+        }
+        return handlePutUp(ctx, PutUpIntents.match(userText, cams.map { it.name }), cams)
+    }
+
+    /** A matched build ask: create the hub CAD job, put the Holodeck tile up, return the line to speak. Blocking. */
+    private fun dispatchCad(ctx: Context, prompt: String): String {
+        val (code, jobId) = Hub.createCadJob(prompt)
+        if (jobId == null) return Hub.failure(code)
+        val queued = Holodeck.rememberCreated(jobId, prompt)
+        TileManager.putUp(ctx, Holodeck.tile(queued))
+        val summary = Holodeck.summary(prompt)
+        try { Store.logAction("CAD job dispatched from phone: $summary") } catch (_: Throwable) {}
+        return "Building $summary — the tile's up, and I'll put it back up when it's done."
+    }
+
+    /** One matched put-up: fetch its real data, put the tile up, return the line to speak (null = not a put-up). */
+    private fun handlePutUp(ctx: Context, r: PutUpIntents.Result, cams: List<HomeAssistant.HaCamera>): String? {
+        return when (r) {
+            is PutUpIntents.Result.Camera -> {
+                if (cams.isEmpty()) {
+                    TileManager.putUpCamerasNotSetUp(ctx)
+                    "The cameras aren't set up yet — Home Assistant isn't connected, or it reports no cameras."
+                } else {
+                    val idx = PutUpIntents.resolveCamera(r.query, cams)
+                    when {
+                        idx >= 0 -> {
+                            TileManager.putUpCamera(ctx, cams[idx])
+                            "${cams[idx].name} is up."
+                        }
+                        r.query.isBlank() -> {
+                            cams.forEach { TileManager.putUpCamera(ctx, it) }
+                            "Cameras are up."
+                        }
+                        else -> "I don't have a camera matching that."
+                    }
+                }
+            }
+            PutUpIntents.Result.CamerasAll -> {
+                if (cams.isEmpty()) {
+                    TileManager.putUpCamerasNotSetUp(ctx)
+                    "The cameras aren't set up yet — Home Assistant isn't connected, or it reports no cameras."
+                } else {
+                    cams.forEach { TileManager.putUpCamera(ctx, it) }
+                    "Cameras are up."
+                }
+            }
+            PutUpIntents.Result.Brief -> {
+                val b = Hub.brief(0)
+                if (b == null) {
+                    "I can't reach the hub on Obelisk right now, so I don't have a brief to put up."
+                } else {
+                    // The brief goes up as a fanned deck (v1.2.19): one card per item,
+                    // built only from the brief's real contents; an empty brief is one
+                    // honest NO BRIEF YET card.
+                    val cards = com.jondude.anzu.overlay.BriefDeck.cards(
+                        b.urgent.map { it.app to it.title },
+                        HoloCards.lines(b.text, 8)
+                    )
+                    TileManager.putUpBriefDeck(
+                        ctx,
+                        cards.ifEmpty { listOf(com.jondude.anzu.overlay.DeckCard("Brief", listOf("NO BRIEF YET"))) }
+                    )
+                    "Your brief is up."
+                }
+            }
+            PutUpIntents.Result.Holodeck -> {
+                when (val look = Holodeck.currentJob()) {
+                    is Holodeck.Lookup.Found -> {
+                        TileManager.putUp(ctx, Holodeck.tile(look.job))
+                        when {
+                            look.job.done -> "${Holodeck.displayTitle(look.job)} is up — done, and ready in the Holodeck."
+                            look.job.failed -> "Your build is up — it failed. The tile has the details."
+                            else -> "Your build is up — ${Holodeck.statusWord(look.job).lowercase()}."
+                        }
+                    }
+                    Holodeck.Lookup.None -> {
+                        TileManager.putUp(ctx, Holodeck.noJobTile(""))
+                        "No Holodeck job is running."
+                    }
+                    Holodeck.Lookup.Unreachable -> {
+                        if (Hub.needsToken) {
+                            "The hub wants its token before it'll show the build. It goes in Settings, Obelisk."
+                        } else {
+                            TileManager.putUp(ctx, Holodeck.noJobTile(Prefs.lastCadJobSummary))
+                            "I can't reach the hub on Obelisk right now, so I can't check the build."
+                        }
+                    }
+                }
+            }
+            // Control/multi results are handled in putUpAsk before this point; reaching
+            // here means the ask wasn't a put-up after all — let it flow to the model.
+            is PutUpIntents.Result.Multi, PutUpIntents.Result.Pin, PutUpIntents.Result.Unpin,
+            PutUpIntents.Result.Grow, PutUpIntents.Result.Shrink, PutUpIntents.Result.ClearAll -> null
+            PutUpIntents.Result.House -> {
+                if (!HomeAssistant.configured()) {
+                    "Home Assistant isn't set up in settings, so there's no house to show."
+                } else {
+                    TileManager.putUpData(ctx, "House", HoloCards.lines(HomeAssistant.summary(), 6))
+                    "The house is up."
+                }
+            }
+            PutUpIntents.Result.NextEvent -> {
+                val events = todayEvents(ctx)
+                if (events.isEmpty()) {
+                    TileManager.putUpData(ctx, "Next Up", listOf("Nothing else today."))
+                    "Nothing else on the calendar today."
+                } else {
+                    TileManager.putUpData(ctx, "Next Up", events)
+                    "Next up: ${events.first()}."
+                }
+            }
+            PutUpIntents.Result.None -> null
+        }
+    }
+
     /** Jon said (or typed) something; Atlas answers. */
     suspend fun reply(
         ctx: Context, said: String, pipe: SpeechPipe? = null, confirm: suspend (String) -> Boolean = { false }
@@ -1552,6 +1738,18 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
             record(userText, text)
             return@withContext text
         }
+        // "Put it up": show-asks become overlay tiles (v1.2.18), matched before any model call.
+        // Returns the line to speak, or null when the ask isn't a put-up and should flow on.
+        putUpAsk(ctx, userText)?.let { said ->
+            record(userText, said)
+            return@withContext said
+        }
+        // "Make me a shelf bracket" (v1.2.20): after the put-up asks so an explicit show-ask always wins.
+        CadIntents.match(userText)?.let { prompt ->
+            val said = dispatchCad(ctx, prompt)
+            record(userText, said)
+            return@withContext said
+        }
         try {
             Mcp.refresh()
         } catch (_: Exception) {
@@ -1563,7 +1761,7 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
         // Primary brain: Hermes (Jon's agent on Athena, running on his Claude subscription). Non-streaming, no tool-loop.
         // On failure it falls through to the Anthropic path below, and whichever tier answers notes the drop.
         // First conversation on a fresh install: pick up Hermes' config from the hub (throttled, silent on failure).
-        if (!Hermes.configured()) Hub.provisionHermesNow()
+        if (Prefs.hermesKey.isBlank()) Hub.provisionHermesNow()
         val hermesPrimary = Hermes.configured() && !OnDevice.preferred(ctx)
         if (hermesPrimary) {
             try {
@@ -1632,24 +1830,12 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
                 return@withContext answer
             } catch (e: Exception) {
                 brainFailure = hermesFailure ?: (e.message ?: e.javaClass.simpleName)
-                if (!Local.configured() && !OnDevice.usable(ctx)) {
+                if (!OnDevice.usable(ctx)) {
                     return@withContext "I couldn't reach my brain. ${e.message ?: ""}".trim()
                 }
             }
         }
-        // Fallback tier: local model (no tools), then Home Assistant, then an honest shrug.
-        if (Local.configured()) {
-            try {
-                val answer = Local.chat(sys, historyPairs() + ("user" to stampNow(userText)), timeoutMs = 20_000, connectTimeoutMs = 2_500).ifBlank { "Hm. I've got nothing." }
-                brainFailure?.let {
-                    BrainHealth.noteFallback(it)
-                    Store.logAction("$mainName failed ($it); answered with the local model")
-                }
-                record(userText, answer)
-                return@withContext answer
-            } catch (_: Exception) {
-            }
-        }
+        // Fallback tiers: the on-phone model (below), then Home Assistant, then an honest shrug.
         // Offline tier: the model on this phone (Android LM). Conversation only, no tools.
         if (OnDevice.usable(ctx)) {
             try {
@@ -1668,7 +1854,7 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
             }
             return@withContext HomeAssistant.command(userText, timeoutMs = 10_000, connectTimeoutMs = 2_500)
         }
-        "I can hear you, but I can't reach a model right now. Check the API key or the local model in settings."
+        "I can hear you, but I can't reach a model right now. Check Hermes and the API key in settings."
     }
 
     private val directives = listOf(
@@ -1725,13 +1911,6 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
             "Don't repeat yourself; recently you said: $recentSaid]"
         val sys = system(ctx)
         var text: String? = null
-        if (Local.configured() && (Prefs.localSmallTalk || !hasKey())) {
-            text = try {
-                Local.chat(sys, historyPairs() + ("user" to prompt), timeoutMs = 20_000, connectTimeoutMs = 2_500).takeIf { it.isNotBlank() }
-            } catch (e: Exception) {
-                null
-            }
-        }
         if (text == null && hasKey()) {
             text = try {
                 val messages = historyMessages()
@@ -1742,10 +1921,8 @@ Tools: remember is for durable facts about Jon, used sparingly. save_note captur
             }
         }
         if (text == null && !hasKey()) {
-            // Helios fix (regression from abb5aef): the local tier is hardwired now (A6), so
-            // "not configured" no longer covers "configured but unreachable". Without this,
-            // Speak up returns silence whenever Ollama can't be reached and there's no API
-            // key — the canned line is the honest fallback (issue #4, Amendment 3 / R1).
+            // No API key and no other tier answers: the canned line is the honest fallback,
+            // never silence (issue #4, Amendment 3 / R1).
             text = if (kind == "greeting") "I'm here." else canned.random()
         }
         text?.also { record("[${Prefs.name} spoke up on its own]", it, "") }

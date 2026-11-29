@@ -56,14 +56,14 @@ const val HOME_ASSISTANT = "http://100.68.172.113"
 const val ATHENA = "100.67.98.121"
 /** Obelisk, the local AI node (Ollama, Hermes, the hub). */
 const val OBELISK = "100.65.202.81"
-/** Ollama on Obelisk (hardwired, spec A6). */
-const val OLLAMA = "http://100.65.202.81:11434"
 /** Kokoro TTS on Obelisk (OpenAI-speech-shaped, hardwired). */
 const val KOKORO_TTS = "http://100.65.202.81:8880/v1"
 /** Chatterbox Turbo TTS on Obelisk (OpenAI-speech-shaped, hardwired). */
 const val CHATTERBOX_TTS = "http://100.65.202.81:8881/v1"
 /** Helios relay MCP on Athena (hardwired, spec A6). */
 const val HELIOS_RELAY = "http://100.67.98.121:8095/mcp"
+/** Hermes on Athena (hardwired, 2026-11-20: Jon put this phone on Tailscale for exactly this). Address + model are built in; the KEY is not — it is provisioned from the hub's token-protected /atlas/hermes-config. */
+const val HERMES_URL = "http://100.67.98.121:8642/v1"
 
 /** MagicDNS names → tailnet IPs, so an address typed or saved by name still works when the name won't resolve. */
 val TAILNET = mapOf(
@@ -136,14 +136,10 @@ object Prefs {
         }
         if (!sp.getBoolean("hardwireV1", false)) {
             // Spec A1+A6 (issue #4, Set 1, Helios step-in): server locations are hardwired —
-            // Jon is the only user. Force the built-in addresses and move the local model
-            // off Mistral/Nemo onto qwen3:14b-ha.
+            // Jon is the only user. Force the built-in addresses.
             val e = sp.edit().putBoolean("hardwireV1", true)
             e.putString("obeliskUrl", OBELISK_HUB)
             e.putString("haUrl", HOME_ASSISTANT)
-            e.putString("ollamaUrl", OLLAMA)
-            val m = sp.getString("ollamaModel", "")
-            if (m.isNullOrBlank() || m == "mistral-nemo" || m == "mistral") e.putString("ollamaModel", "qwen3:14b-ha")
             e.apply()
         }
         if (!sp.getBoolean("modelFixV1", false)) {
@@ -159,19 +155,36 @@ object Prefs {
             e.apply()
         }
         if (!sp.getBoolean("atlasModelV1", false)) {
-            // Amendment 6: atlas:14b passed its eval gate against qwen3:14b-ha. Move blank/old-default values onto it;
-            // keep a custom model Jon typed himself.
-            val e = sp.edit().putBoolean("atlasModelV1", true)
-            val m = sp.getString("ollamaModel", "")?.trim().orEmpty()
-            if (m.isEmpty() || m == "qwen3:14b-ha") {
-                e.putString("ollamaModel", "atlas:14b")
-                Log.i("Prefs", "atlasModelV1: moved local model '$m' -> atlas:14b")
-            }
-            e.apply()
+            // Retired (v1.2.22): the app no longer calls Ollama; hermesOnlyV1 below clears the fields.
+            sp.edit().putBoolean("atlasModelV1", true).apply()
+        }
+        if (!sp.getBoolean("hermesOnlyV1", false)) {
+            // v1.2.22 (Jon, 2026-11-28): all smarts go through Hermes only. The direct Ollama lane evicted
+            // Hermes' pinned fallback model on every call; clear the old URL/model so existing installs stop cold.
+            sp.edit().putBoolean("hermesOnlyV1", true).putString("ollamaUrl", "").putString("ollamaModel", "").apply()
         }
         if (!sp.getBoolean("renamedToAtlas", false)) {
             val e = sp.edit().putBoolean("renamedToAtlas", true)
             if (sp.getString("name", null) == "Corin") e.putString("name", "Atlas")
+            e.apply()
+        }
+        if (!sp.getBoolean("launcherMicV1", false)) {
+            // v1.2.17 (Jon, 2026-11-20): "it needs to listen in the phone" — on the Atlas
+            // launcher phone the wake word and the voice loop use the phone's own mics.
+            // Fires exactly once; a mic source Jon later picks in Settings is his and
+            // survives every later init.
+            val e = sp.edit().putBoolean("launcherMicV1", true)
+            e.putInt("micSource", 2)
+            e.apply()
+        }
+        if (!sp.getBoolean("hardwireHermesV1", false)) {
+            // Hermes is hardwired (2026-11-20): force the built-in Athena tailnet address on
+            // every install, including ones that saved a blank or typed URL. The model is
+            // only filled when blank (the hub payload names the same model anyway); the key
+            // is never touched here — it comes from the hub, never from source.
+            val e = sp.edit().putBoolean("hardwireHermesV1", true)
+            e.putString("hermesUrl", HERMES_URL)
+            if (sp.getString("hermesModel", "").isNullOrBlank()) e.putString("hermesModel", "hermes-agent")
             e.apply()
         }
     }
@@ -208,8 +221,8 @@ object Prefs {
     var chatterboxVoice by StrPref("chatterboxVoice", "default")
     var obeliskUrl by StrPref("obeliskUrl", OBELISK_HUB)
     var hubToken by StrPref("hubToken", "")
-    var ollamaUrl by StrPref("ollamaUrl", OLLAMA)
-    var ollamaModel by StrPref("ollamaModel", "atlas:14b")
+    var ollamaUrl by StrPref("ollamaUrl", "")
+    var ollamaModel by StrPref("ollamaModel", "")
     var localSmallTalk by BoolPref("localSmallTalk", false)
     /** Use Jon's Android LM app as the on-phone brain when offline or when the other tiers fail. */
     var offlineBrain by BoolPref("offlineBrain", true)
@@ -232,10 +245,11 @@ object Prefs {
     var wakeWord by BoolPref("wakeWord", true)
     var callNotes by BoolPref("callNotes", false)
     var vaultUri by StrPref("vaultUri", "")
-    var hermesUrl by StrPref("hermesUrl", "")
+    var hermesUrl by StrPref("hermesUrl", HERMES_URL)
     var hermesKey by StrPref("hermesKey", "")
     var hermesModel by StrPref("hermesModel", "hermes-agent")
     var hermesProvisionTriedAt by LongPref("hermesProvisionTriedAt", 0L)
+    var hermesProvisionTokenHash by StrPref("hermesProvisionTokenHash", "")
     var buddieFastLink by BoolPref("buddieFastLink", false)
     var buddieCompressedFirst by BoolPref("buddieCompressedFirst", false)
     var commuteAlerts by BoolPref("commuteAlerts", true)
@@ -266,6 +280,23 @@ object Prefs {
     var micSource by IntPref("micSource", 0)
     /** Hands-free "Atlas" through a headset or the phone (WakeListener). On by default. */
     var wakeListen by BoolPref("wakeListen", true)
+    /** Jon's rule (v1.2.17): spoken responses only while earphones/headphones are connected. On by default. */
+    var headphonesOnlySpeech by BoolPref("headphonesOnlySpeech", true)
+    /** The launcher has asked for the microphone once (for the wake word); never nag again after that. */
+    var wakeMicPrompted by BoolPref("wakeMicPromptedV1", false)
+    // Overlay tiles (v1.2.19): interaction-layer persistence.
+    /** Pinned tile ids (unit-separator joined), re-armed on the stack at startup so pins survive overlay restarts. */
+    var tilePinnedIds by StrPref("tilePinnedIdsV1", "")
+    /** Dragged tile positions, serialized by TilePositions (id TAB x TAB y per line). */
+    var tilePositions by StrPref("tilePositionsV1", "")
+    /** The last CAD job the Holodeck tile saw, and its one-line summary for the stale display. */
+    var lastCadJobId by StrPref("lastCadJobId", "")
+    var lastCadJobSummary by StrPref("lastCadJobSummary", "")
+    /** DONE watcher (v1.2.20): both belong to lastCadJobId and reset whenever a new id is remembered. */
+    var cadJobSeenActive by BoolPref("cadJobSeenActiveV1", false)
+    var cadJobDoneAnnounced by BoolPref("cadJobDoneAnnouncedV1", false)
+    /** Lock screen: the Atlas orb over the keyguard (v1.2.19). Default ON for this device; Jon can turn it off. */
+    var lockOrb by BoolPref("lockOrbV1", true)
     // Context Discretion
     var guestsUntil by LongPref("guestsUntil", 0L)
     var bedtimeHour by IntPref("bedtimeHour", 23)
