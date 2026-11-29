@@ -33,11 +33,14 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.graphics.Bitmap
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.jondude.anzu.Earcons
+import com.jondude.anzu.R
 import com.jondude.anzu.Glasses
 import com.jondude.anzu.GlassesService
 import com.jondude.anzu.Prefs
@@ -96,6 +99,23 @@ class OverlayService : Service() {
     private var powerText: TextView? = null
     private var quietChip: TextView? = null
     private var card: View? = null
+
+    // ---- Put-up tiles (v1.2.18): floating cyan-glass windows over whatever app is open ----
+    private val tileViews = LinkedHashMap<String, View>()
+    private val tileHeaders = HashMap<String, TextView>()
+    private val tileImages = HashMap<String, ImageView>()
+    private val tileBodies = HashMap<String, LinearLayout>()
+    private val tileCloses = HashMap<String, TextView>()
+    private val tilePins = HashMap<String, TextView>()
+    private val tileBitmaps = HashMap<String, Bitmap>()
+    private val tileLastTap = HashMap<String, Long>()
+    private var tileChip: View? = null
+    private var expandedTileId: String? = null
+    private var tileTimerOn = false
+    private val tileTick = Runnable { refreshTileSnapshots() }
+    // The Holodeck tile's poll (v1.2.19): re-reads its CAD job while the tile is up.
+    private var holoTimerOn = false
+    private val holoTick = Runnable { pollHolodeckTile() }
     private var ambient = false
     private var sensors: android.hardware.SensorManager? = null
     private var idLine: TextView? = null
@@ -165,6 +185,7 @@ class OverlayService : Service() {
             announceOnline(sp)
             armAmbient()
             try { registerReceiver(unlockReceiver, android.content.IntentFilter(Intent.ACTION_USER_PRESENT)) } catch (_: Throwable) {}
+            try { registerReceiver(screenOnReceiver, android.content.IntentFilter(Intent.ACTION_SCREEN_ON)) } catch (_: Throwable) {}
         observe()
             crumb(this, "observe ok")
             scheduleRoam()
@@ -181,6 +202,7 @@ class OverlayService : Service() {
         isRunning = true
         instance = this
         clearError(this)
+        renderTiles()
         crumb(this, "running")
     }
 
@@ -197,6 +219,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         try { unregisterReceiver(unlockReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(screenOnReceiver) } catch (_: Throwable) {}
         WakeListener.stop()
         try { edge?.let { wm.removeView(it) } } catch (_: Throwable) {}
         edge = null
@@ -207,6 +230,11 @@ class OverlayService : Service() {
         removeHighlight()
         removeBubble()
         removeCard()
+        tileTimerOn = false
+        tileViews.values.forEach { try { wm.removeView(it) } catch (_: Throwable) {} }
+        tileViews.clear()
+        tileChip?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
+        tileChip = null
         collapse(save = false)
         orb?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         orb = null
@@ -837,6 +865,420 @@ class OverlayService : Service() {
         }
     }
 
+    // ---------------------------------------------------------------- put-up tiles (v1.2.18)
+
+    /** The tile glass: near-black translucent, a 1dp cyan border, softly rounded (mockups D3/D5/D2). */
+    private fun tileGlass(): GradientDrawable = GradientDrawable().apply {
+        setColor(Color.argb(232, 5, 14, 18))
+        cornerRadius = dp(14).toFloat()
+        setStroke(dp(1), Color.parseColor(Holo.CYAN))
+    }
+
+    private fun rajdhani(semibold: Boolean): Typeface = try {
+        resources.getFont(if (semibold) R.font.rajdhani_semibold else R.font.rajdhani_medium)
+    } catch (_: Throwable) {
+        Typeface.DEFAULT
+    }
+
+    /** Reconcile the tile windows with TileManager's stack: at most 4 tiles + the chip = 5 windows. Main thread. */
+    fun renderTiles() {
+        try {
+            val st = TileManager.state()
+            if (expandedTileId != null && st.visible.none { it.id == expandedTileId }) expandedTileId = null
+            // While a tile is grown (v1.2.19 D10 hero), it is the ONLY tile window;
+            // the rest stand behind the chip's "+N". Ungrowing re-derives the layout
+            // from the stack, so the previous arrangement comes back exactly.
+            val grownTile = st.grown
+            val shown = if (grownTile != null) listOf(grownTile) else st.visible
+            (tileViews.keys - shown.map { it.id }.toSet()).toList().forEach { id ->
+                tileViews.remove(id)?.let { v -> try { wm.removeView(v) } catch (_: Throwable) {} }
+                tileHeaders.remove(id); tileImages.remove(id); tileBodies.remove(id); tileCloses.remove(id); tilePins.remove(id)
+            }
+            shown.forEach { tile ->
+                val i = st.visible.indexOf(tile)
+                val grown = tile.id == st.grownId
+                val expanded = !grown && tile.id == expandedTileId
+                val p = when {
+                    grown -> TileLayout.heroPlacement()
+                    expanded -> TileLayout.expandedPlacement()
+                    else -> {
+                        val auto = TileLayout.placement(i, st.visible.size, st.mode, tile.kind)
+                        // A dragged tile opens where Jon left it; the layout engine yields.
+                        TileManager.rememberedPosition(tile.id)?.let { (x, y) ->
+                            TileLayout.Placement(x, y, auto.wFrac)
+                        } ?: auto
+                    }
+                }
+                val w = (p.wFrac * screenW).toInt()
+                val existing = tileViews[tile.id]
+                val view: View
+                val lp: WindowManager.LayoutParams
+                if (existing == null) {
+                    view = buildTileView(tile)
+                    lp = WindowManager.LayoutParams(
+                        w, WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        PixelFormat.TRANSLUCENT
+                    ).apply { gravity = Gravity.TOP or Gravity.START }
+                    tileViews[tile.id] = view
+                    updateTileView(tile, expanded || grown, w)
+                    view.measure(
+                        View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                    )
+                    lp.x = (p.xFrac * screenW).toInt().coerceIn(0, (screenW - w).coerceAtLeast(0))
+                    lp.y = tileY(p, view.measuredHeight)
+                    wm.addView(view, lp)
+                } else {
+                    view = existing
+                    lp = view.layoutParams as WindowManager.LayoutParams
+                    updateTileView(tile, expanded || grown, w)
+                    if (lp.width != w) lp.width = w
+                    view.measure(
+                        View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                    )
+                    lp.x = (p.xFrac * screenW).toInt().coerceIn(0, (screenW - w).coerceAtLeast(0))
+                    lp.y = tileY(p, view.measuredHeight)
+                    try { wm.updateViewLayout(view, lp) } catch (_: Throwable) {}
+                }
+                view.alpha = if (grownTile == null && expandedTileId != null && !expanded) 0.35f else 1f
+            }
+            renderTileChip(st)
+            syncTileTimer()
+        } catch (t: Throwable) {
+            crumb(this, "tiles failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    private fun tileY(p: TileLayout.Placement, h: Int): Int =
+        if (p.fromBottom) (screenH - navBarH() - h - (p.yFrac * screenH).toInt()).coerceAtLeast(minY())
+        else (p.yFrac * screenH).toInt().coerceIn(minY(), (screenH - navBarH() - h).coerceAtLeast(minY()))
+
+    private fun buildTileView(tile: OverlayTile): View {
+        val ctx = this
+        val root = FrameLayout(ctx).apply { background = tileGlass() }
+        val col = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(11))
+        }
+        root.addView(col)
+        val headRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val header = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.parseColor(Holo.CYAN))
+            typeface = rajdhani(true)
+            letterSpacing = 0.14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        headRow.addView(header, LinearLayout.LayoutParams(0, -2, 1f))
+        // The pin marker (v1.2.19): a small cyan PIN tag, visible only while pinned.
+        val pin = TextView(ctx).apply {
+            text = "PIN"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            setTextColor(Color.parseColor(Holo.CYAN))
+            typeface = rajdhani(true)
+            letterSpacing = 0.18f
+            setPadding(dp(5), dp(1), dp(5), dp(1))
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(1), Color.parseColor(Holo.CYAN))
+            }
+            visibility = View.GONE
+        }
+        headRow.addView(pin)
+        val close = TextView(ctx).apply {
+            text = "✕"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor(Holo.CYAN))
+            setPadding(dp(8), 0, dp(2), 0)
+            visibility = View.GONE
+            setOnClickListener {
+                if (TileManager.state().grownId == tile.id) TileManager.shrink()
+                expandedTileId = null
+                renderTiles()
+            }
+        }
+        headRow.addView(close)
+        col.addView(headRow)
+        val img = ImageView(ctx).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Color.parseColor("#0A1F29"))
+            visibility = View.GONE
+        }
+        col.addView(img, LinearLayout.LayoutParams(-1, dp(90)).apply { topMargin = dp(8) })
+        val body = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(body, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        tileHeaders[tile.id] = header
+        tileImages[tile.id] = img
+        tileBodies[tile.id] = body
+        tileCloses[tile.id] = close
+        tilePins[tile.id] = pin
+        // ---- the interaction layer's touch grammar (v1.2.19) ----
+        // Drag by the header: move the window live; on drop, remember the position
+        // per tile identity so the next put-up opens there.
+        var dragMoved = false
+        var dragStart: FloatArray? = null
+        var dragDownAt = 0L
+        headRow.setOnTouchListener { _, ev ->
+            val lp = root.layoutParams as? WindowManager.LayoutParams ?: return@setOnTouchListener false
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    dragMoved = false
+                    dragDownAt = System.currentTimeMillis()
+                    dragStart = floatArrayOf(ev.rawX, ev.rawY, lp.x.toFloat(), lp.y.toFloat())
+                    true // consume: a header touch is a drag, a tap, or a long-press — all handled here
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val start = dragStart ?: return@setOnTouchListener true
+                    val dx = ev.rawX - start[0]
+                    val dy = ev.rawY - start[1]
+                    if (!dragMoved && kotlin.math.abs(dx) + kotlin.math.abs(dy) < dp(6)) return@setOnTouchListener true
+                    dragMoved = true
+                    lp.x = (start[2] + dx).toInt().coerceIn(0, (screenW - root.width).coerceAtLeast(0))
+                    lp.y = (start[3] + dy).toInt().coerceIn(minY(), (screenH - root.height).coerceAtLeast(minY()))
+                    try { wm.updateViewLayout(root, lp) } catch (_: Throwable) {}
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    when {
+                        dragMoved -> TileManager.rememberPosition(tile.id, lp.x.toFloat() / screenW, lp.y.toFloat() / screenH)
+                        System.currentTimeMillis() - dragDownAt >= 500 -> TileManager.togglePin(tile.id) // header long-press
+                        else -> root.performClick() // a plain header tap behaves like a tap anywhere on the tile
+                    }
+                    dragStart = null
+                    true
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> { dragStart = null; true }
+                else -> true
+            }
+        }
+        // Swipe across a deck tile flicks its top card away (v1.2.19, D7).
+        var swipeDown: FloatArray? = null
+        root.setOnTouchListener { _, ev ->
+            val isDeck = TileManager.state().visible.firstOrNull { it.id == tile.id }?.cards?.isNotEmpty() == true
+            if (!isDeck) return@setOnTouchListener false
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> { swipeDown = floatArrayOf(ev.rawX, ev.rawY); false }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val s = swipeDown; swipeDown = null
+                    if (s != null && kotlin.math.abs(ev.rawX - s[0]) > dp(56) && kotlin.math.abs(ev.rawX - s[0]) > kotlin.math.abs(ev.rawY - s[1])) {
+                        TileManager.advanceDeck(tile.id)
+                        true
+                    } else false
+                }
+                else -> false
+            }
+        }
+        root.setOnClickListener {
+            val now = System.currentTimeMillis()
+            val last = tileLastTap[tile.id] ?: 0L
+            tileLastTap[tile.id] = now
+            val st = TileManager.state()
+            val t = st.visible.firstOrNull { it.id == tile.id }
+            when {
+                // Double-tap grows to the D10 hero.
+                now - last < 350 -> { tileLastTap.remove(tile.id); TileManager.grow(tile.id) }
+                // Tapping the hero restores the layout it grew from.
+                st.grownId == tile.id -> TileManager.shrink()
+                // A deck tile's tap advances the deck (the deck IS its expanded form).
+                t?.cards?.isNotEmpty() == true -> TileManager.advanceDeck(tile.id)
+                else -> {
+                    expandedTileId = if (expandedTileId == tile.id) null else tile.id
+                    renderTiles()
+                }
+            }
+        }
+        // Long-press toggles the pin.
+        root.setOnLongClickListener {
+            TileManager.togglePin(tile.id)
+            true
+        }
+        return root
+    }
+
+    /** Fill a tile window's contents: header (with its honesty label), the camera still at 16:9, the text lines. */
+    private fun updateTileView(tile: OverlayTile, expanded: Boolean, widthPx: Int) {
+        tileHeaders[tile.id]?.text = tile.header()
+        tileCloses[tile.id]?.visibility = if (expanded) View.VISIBLE else View.GONE
+        tilePins[tile.id]?.visibility =
+            if (TileManager.state().isPinned(tile.id)) View.VISIBLE else View.GONE
+        val hasImage = tile.kind == TileKind.CAMERA && !tile.imageKey.isNullOrBlank()
+        tileImages[tile.id]?.let { img ->
+            if (hasImage) {
+                img.visibility = View.VISIBLE
+                val w = if (widthPx > 0) widthPx - dp(24) else dp(160)
+                (img.layoutParams as? LinearLayout.LayoutParams)?.let { it.height = w * 9 / 16 }
+                tileBitmaps[tile.imageKey!!]?.let { img.setImageBitmap(it) }
+            } else {
+                img.visibility = View.GONE
+            }
+        }
+        val body = tileBodies[tile.id] ?: return
+        body.removeAllViews()
+        val ctx = this
+        fun lineRow(text: String, sizeSp: Float, color: Int, semibold: Boolean = false, padTop: Int = 2) {
+            body.addView(TextView(ctx).apply {
+                this.text = text
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+                setTextColor(color)
+                typeface = rajdhani(semibold)
+                setPadding(0, dp(padTop), 0, 0)
+            }, LinearLayout.LayoutParams(-2, -2))
+        }
+        if (tile.cards.isNotEmpty()) {
+            // The fanned deck (v1.2.19, D7): the next two cards peek above the top
+            // card as dim header strips; the counter chip closes the card.
+            val idx = TileManager.deckIndex(tile.id).coerceIn(0, tile.cards.size - 1)
+            for (j in (idx + 1)..minOf(idx + 2, tile.cards.size - 1)) {
+                lineRow("▸ " + tile.cards[j].title.uppercase(), 10f, Color.parseColor("#5E8A94"), semibold = true, padTop = 3)
+            }
+            val card = tile.cards[idx]
+            if (tile.cards.size > 1 && !card.title.equals(tile.title, ignoreCase = true)) {
+                lineRow(card.title.uppercase(), 10f, Color.parseColor(Holo.CYAN), semibold = true, padTop = 4)
+            }
+            for (line in card.lines.take(if (expanded) 12 else 6)) {
+                lineRow(line, 13f, Color.parseColor("#E6FBFF"))
+            }
+            lineRow(BriefDeck.counter(idx, tile.cards.size), 9f, Color.parseColor("#5E8A94"), semibold = true, padTop = 5)
+            return
+        }
+        for (line in tile.lines.take(if (expanded) 12 else 6)) {
+            lineRow(line, 13f, Color.parseColor("#E6FBFF"))
+        }
+    }
+
+    /** The caption chip (D3/D2): what Atlas is showing, with a ✕ that takes everything down. One extra window. */
+    private fun renderTileChip(st: TileStack.State) {
+        tileChip?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
+        tileChip = null
+        // Grown (v1.2.19): the chip names the hero and counts what stands behind it
+        // ("+N"); its ✕ restores the layout instead of clearing.
+        val grownTile = st.grown
+        val text = if (grownTile != null) {
+            val hidden = st.total - 1
+            "ATLAS · " + grownTile.title.trim().uppercase() +
+                if (hidden > 0) "  " + TileLayout.collapsedChipText(hidden) else ""
+        } else TileLayout.chipText(st) ?: return
+        val ctx = this
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = tileGlass()
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+        }
+        row.addView(TextView(ctx).apply {
+            this.text = text
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(Color.parseColor(Holo.CYAN))
+            typeface = rajdhani(true)
+            letterSpacing = 0.12f
+        })
+        row.addView(TextView(ctx).apply {
+            this.text = "✕"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.parseColor(Holo.CYAN))
+            setPadding(dp(9), 0, dp(4), 0)
+            setOnClickListener {
+                if (TileManager.state().grownId != null) TileManager.shrink() else TileManager.clearAll()
+            }
+        })
+        row.measure(
+            View.MeasureSpec.makeMeasureSpec(screenW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val lp = WindowManager.LayoutParams(
+            row.measuredWidth, row.measuredHeight,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = minY() + dp(8)
+        }
+        wm.addView(row, lp)
+        tileChip = row
+    }
+
+    /** Keep the 10-second snapshot loop alive exactly while a camera tile is on screen — never longer. */
+    private fun syncTileTimer() {
+        val hasCam = TileManager.state().visible.any { it.kind == TileKind.CAMERA && !it.imageKey.isNullOrBlank() }
+        if (hasCam && !tileTimerOn) {
+            tileTimerOn = true
+            refreshTileSnapshots()
+        } else if (!hasCam && tileTimerOn) {
+            tileTimerOn = false
+            main.removeCallbacks(tileTick)
+        }
+        // The Holodeck poll (v1.2.19) lives exactly as long as its tile does.
+        val holoUp = TileManager.state().visible.any { it.id == com.jondude.anzu.assist.Holodeck.TILE_ID }
+        if (holoUp && !holoTimerOn) {
+            holoTimerOn = true
+            pollHolodeckTile()
+        } else if (!holoUp && holoTimerOn) {
+            holoTimerOn = false
+            main.removeCallbacks(holoTick)
+        }
+    }
+
+    /** Re-read the Holodeck tile's CAD job on the hub; TileManager updates the tile in place on a change. */
+    private fun pollHolodeckTile() {
+        if (!holoTimerOn) return
+        scope.launch(Dispatchers.IO) { TileManager.refreshHolodeckTile() }
+        main.postDelayed(holoTick, 15_000)
+    }
+
+    /**
+     * Fetch a fresh still for every camera tile up, stamp its header with the fetch time
+     * ("SNAPSHOT 4:21 PM" — stills, never "live"), and repaint. Re-arms itself every
+     * 10 s only while [tileTimerOn]; dismissing the last camera tile stops the loop.
+     */
+    private fun refreshTileSnapshots() {
+        if (!tileTimerOn) return
+        // Only tiles actually rendered get refreshed — a camera hidden behind a grown
+        // hero (v1.2.19) is not visible, so it is not polled; the grown camera is.
+        val cams = TileManager.state().visible.filter {
+            it.kind == TileKind.CAMERA && !it.imageKey.isNullOrBlank() && tileViews.containsKey(it.id)
+        }
+        if (cams.isEmpty()) {
+            tileTimerOn = false
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            var changed = false
+            for (tile in cams) {
+                val bmp = try {
+                    com.jondude.anzu.assist.HomeAssistant.cameraSnapshot(tile.imageKey!!)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (bmp != null) {
+                    tileBitmaps[tile.imageKey!!] = bmp
+                    val label = "SNAPSHOT " + java.text.SimpleDateFormat("h:mm a", java.util.Locale.US).format(java.util.Date())
+                    TileManager.noteSnapshot(tile.id, label, System.currentTimeMillis())
+                    changed = true
+                }
+            }
+            if (changed) main.post { refreshTileContents() }
+        }
+        main.postDelayed(tileTick, 10_000)
+    }
+
+    /** Repaint headers + stills of the tile windows already up (the snapshot refresh path). Main thread. */
+    private fun refreshTileContents() {
+        for (tile in TileManager.state().visible) {
+            tileHeaders[tile.id]?.text = tile.header()
+            val key = tile.imageKey
+            if (key != null) tileBitmaps[key]?.let { bmp -> tileImages[tile.id]?.setImageBitmap(bmp) }
+        }
+    }
+
     // ---------------------------------------------------------------- show & point
 
     private val finishPoint = Runnable { endPoint() }
@@ -1101,7 +1543,7 @@ class OverlayService : Service() {
         // Live status of anything handed to Hermes, Helios or research; empty when nothing is running.
         val jl = TextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
-            setTextColor(Color.parseColor(Holo.ACCENT))
+            setTextColor(Color.parseColor(Holo.CYAN))
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             letterSpacing = 0.08f
             maxLines = 2
@@ -1152,8 +1594,8 @@ class OverlayService : Service() {
             setEnabled(ctx, false)
             stopSelf()
         }.apply {
-            setTextColor(Color.parseColor(Holo.ACCENT))
-            (background as GradientDrawable).setStroke(dp(1), Color.parseColor(Holo.ACCENT))
+            setTextColor(Color.parseColor(Holo.CYAN_DIM))
+            (background as GradientDrawable).setStroke(dp(1), Color.parseColor(Holo.CYAN_DIM))
         }
         col.addView(row, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
         // Second row: size and hide, so four chips never overflow the 240dp panel.
@@ -1384,6 +1826,22 @@ class OverlayService : Service() {
         override fun onReceive(c: Context, i: Intent) { maybeMorning() }
     }
 
+    /**
+     * The lock-screen orb's trigger (v1.2.19): the screen woke while the device is
+     * locked → put the orb over the keyguard. It never wakes the screen itself (this
+     * fires BECAUSE the screen came on) and never fires unlocked.
+     */
+    private val screenOnReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            try {
+                val km = c.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+                if (com.jondude.anzu.launcher.LockOrb.shouldShow(com.jondude.anzu.Prefs.lockOrb, km.isKeyguardLocked)) {
+                    com.jondude.anzu.launcher.LockOrbActivity.show(c)
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
     /** True when the morning greeting will run at the next unlock — the one condition both the startup announcement and [maybeMorning] check. */
     private fun morningPending(): Boolean {
         val cal = java.util.Calendar.getInstance()
@@ -1567,6 +2025,12 @@ class OverlayService : Service() {
         fun card(title: String, lines: List<String>) {
             val svc = instance ?: return
             svc.main.post { svc.showCard(title, lines) }
+        }
+
+        /** Put-up tiles changed (TileManager): re-render them. Safe from any thread; no-op if the overlay isn't running. */
+        fun tilesChanged() {
+            val svc = instance ?: return
+            svc.main.post { svc.renderTiles() }
         }
 
         /** Colour-coded alert: lights the rim and recolours the display (amber warning, red critical). Safe from any thread. */
