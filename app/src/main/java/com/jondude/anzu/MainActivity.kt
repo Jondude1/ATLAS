@@ -280,6 +280,7 @@ fun SoftButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Bool
 val REQUESTED = arrayOf(
     Manifest.permission.BLUETOOTH_CONNECT,
     Manifest.permission.BLUETOOTH_SCAN,
+    Manifest.permission.BLUETOOTH_ADVERTISE,
     Manifest.permission.RECORD_AUDIO,
     Manifest.permission.POST_NOTIFICATIONS,
     Manifest.permission.ACCESS_FINE_LOCATION,

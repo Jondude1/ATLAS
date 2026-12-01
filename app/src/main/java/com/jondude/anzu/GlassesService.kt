@@ -119,6 +119,7 @@ class GlassesService : Service() {
         ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
         checkAlreadyConnected()
         WakeListener.start(this)
+        DeskBeacon.start(this)
         // Keep the notification honest about whether "Atlas" is being listened for.
         scope.launch {
             var last = ""
@@ -145,6 +146,7 @@ class GlassesService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        DeskBeacon.start(this) // picks up a permission granted after the service started
         val fromUi = intent?.getBooleanExtra(EXTRA_FROM_UI, false) == true
         if (!startedForeground || fromUi) {
             var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
@@ -192,6 +194,7 @@ class GlassesService : Service() {
 
     override fun onDestroy() {
         WakeListener.stop()
+        DeskBeacon.stop(this)
         try {
             unregisterReceiver(receiver)
         } catch (_: Exception) {
