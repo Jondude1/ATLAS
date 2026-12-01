@@ -15,8 +15,6 @@ Hub env vars:
     ATLAS_LLM_URL    OpenAI-style chat endpoint (default http://localhost:11434/v1, Ollama)
     ATLAS_LLM_MODEL  model name for that endpoint (default atlas:14b)
     ATLAS_TOKEN      if set, every /atlas/* request needs Authorization: Bearer <token>
-    ANTHROPIC_API_KEY  lets the hub answer for DeskGhost/HomeGhost through Claude when Athena is down (POST /atlas/ask-claude)
-    ATLAS_CLAUDE_MODEL model for that route (default claude-haiku-5-5)
 
 Optional, for transcribing the Buddie earbud stream with Whisper on the node
 (the phone only falls back to this when Android's own recognizer can't do it):
@@ -257,31 +255,35 @@ class AskClaude(BaseModel):
     messages: list[dict]
 
 
+ASK_BRAIN_TIMEOUT_S = 75
+
+
 @app.post("/atlas/ask-claude")
 async def ask_claude(body: AskClaude):
-    """Backup brain for the desk boxes: OpenAI-shaped messages in, Claude's answer out (same shape).
+    """Backup brain for the desk boxes (DeskGhost, HomeGhost) when Athena can't be reached.
 
-    The key stays on this machine (ANTHROPIC_API_KEY), so the apps hold none. Tailnet-only, like /atlas/log.
-    Used when Athena/Hermes can't be reached; Obelisk is on a UPS, so it still answers through a power cut.
+    OpenAI-shaped messages in, the same shape out. The answer comes from Hermes running on this node
+    (`hermes -z`, the same one-shot /atlas/delegate uses), so it runs on Jon's own Hermes credits: no API key
+    anywhere. Obelisk is on a UPS, so this still answers through a power cut. Tailnet-only, like /atlas/log.
     """
-    key = os.environ.get("ANTHROPIC_API_KEY")
-    if not key:
-        raise HTTPException(status_code=503, detail="ANTHROPIC_API_KEY not set on the hub")
     system = "\n".join(str(m.get("content", "")) for m in body.messages if m.get("role") == "system").strip()
-    chat = [{"role": m["role"], "content": str(m.get("content", ""))} for m in body.messages if m.get("role") in ("user", "assistant")]
-    if not chat:
+    turns = [m for m in body.messages if m.get("role") in ("user", "assistant") and str(m.get("content", "")).strip()]
+    if not turns:
         raise HTTPException(status_code=400, detail="no messages")
-    payload = {"model": os.environ.get("ATLAS_CLAUDE_MODEL", "claude-haiku-5-5"), "max_tokens": 1500, "messages": chat}
+    lines = []
     if system:
-        payload["system"] = system
-    try:
-        async with httpx.AsyncClient(timeout=90) as client:
-            r = await client.post("https://api.anthropic.com/v1/messages", json=payload,
-                                  headers={"x-api-key": key, "anthropic-version": "2023-06-01"})
-        r.raise_for_status()
-        text = r.json()["content"][0]["text"]
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"claude unreachable: {type(e).__name__}")
+        lines.append(system)
+        lines.append("")
+    if len(turns) > 1:
+        lines.append("Conversation so far:")
+        for m in turns[:-1]:
+            lines.append(("Jon: " if m["role"] == "user" else "Atlas: ") + str(m["content"]).strip())
+        lines.append("")
+    last = turns[-1]
+    lines.append(("Jon now says: " if last["role"] == "user" else "Continue: ") + str(last["content"]).strip())
+    lines.append("")
+    lines.append("Reply as Atlas with only your answer in the format asked for. Do not use tools or run commands; just answer.")
+    text = await _run_hermes_oneshot("\n".join(lines), timeout_s=ASK_BRAIN_TIMEOUT_S)
     return {"choices": [{"message": {"role": "assistant", "content": text}}]}
 
 
@@ -2833,7 +2835,7 @@ class Delegate(BaseModel):
     task: str
 
 
-async def _run_hermes_oneshot(task: str) -> str:
+async def _run_hermes_oneshot(task: str, timeout_s: float = DELEGATE_TIMEOUT_S) -> str:
     """Runs `hermes -z <task>` one-shot and returns its stdout on success.
     Raises HTTPException(502) when Hermes is missing, times out, or exits
     non-zero (fix #5) — a failure must never be spoken as Hermes's answer.
@@ -2848,7 +2850,7 @@ async def _run_hermes_oneshot(task: str) -> str:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=DELEGATE_TIMEOUT_S)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
