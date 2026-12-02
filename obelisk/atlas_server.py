@@ -215,6 +215,9 @@ async def _atlas_lifespan(app):
 
 
 app = FastAPI(title="Atlas on Obelisk", lifespan=_atlas_lifespan)
+
+from hologram_routes import router as _hologram_router  # noqa: E402
+app.include_router(_hologram_router)
 state = {"device": "unknown", "since": 0.0, "started": time.time()}
 
 
