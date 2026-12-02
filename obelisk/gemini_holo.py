@@ -5,7 +5,9 @@ profile. One prompt makes ONE image: a 5x3 contact sheet of the same object turn
 phones cut into 15 frames and play as an animated hologram.
 
 One-time setup on the hub (Nexus):
-    pip install playwright && playwright install chromium
+    (Arch/Omarchy)  sudo pacman -S chromium            # skip if Chromium or Chrome is already installed
+                    python -m venv ~/.atlas/venv && ~/.atlas/venv/bin/pip install playwright
+                    (no `playwright install` needed: it drives the system browser)
     python gemini_holo.py login      # opens a real browser window: sign in to Google/Gemini, then close it
 
 Needs a Gemini web UI in English; Google changes that page now and then, so on any failure a screenshot and the page text
@@ -25,6 +27,18 @@ PROFILE = Path(os.environ.get("GEMINI_PROFILE", str(HOME / "gemini-profile"))).e
 CACHE = HOME / "holograms"
 DEBUG = HOME / "gemini-debug"
 GEMINI_URL = "https://gemini.google.com/app"
+
+
+BROWSER_ARGS = ["--password-store=basic", "--disable-blink-features=AutomationControlled"]
+
+
+def system_browser():
+    """The browser installed on the hub. The same one must be used to sign in and to run, or the saved login won't open."""
+    import shutil
+    for x in (os.environ.get("GEMINI_BROWSER"), "chromium", "google-chrome-stable", "google-chrome", "chromium-browser", "brave"):
+        if x and shutil.which(x):
+            return shutil.which(x)
+    return None
 
 
 class NotSignedIn(Exception):
@@ -83,9 +97,10 @@ async def generate_sheet(subject: str, timeout_s: int = 300) -> Path:
     CACHE.mkdir(parents=True, exist_ok=True)
     PROFILE.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as pw:
+        exe = system_browser()
         ctx = await pw.chromium.launch_persistent_context(
-            str(PROFILE), headless=True, viewport={"width": 1400, "height": 1000},
-            args=["--disable-blink-features=AutomationControlled"], ignore_default_args=["--enable-automation"])
+            str(PROFILE), headless=True, viewport={"width": 1400, "height": 1000}, executable_path=exe,
+            args=BROWSER_ARGS, ignore_default_args=["--enable-automation"])
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             await page.goto(GEMINI_URL, wait_until="domcontentloaded", timeout=45_000)
@@ -145,14 +160,13 @@ async def generate_sheet(subject: str, timeout_s: int = 300) -> Path:
 
 def login():
     """Opens the same profile in a normal Chrome window so Jon can sign in once (Google blocks sign-in inside automation)."""
-    import shutil
     import subprocess
     PROFILE.mkdir(parents=True, exist_ok=True)
-    exe = next((shutil.which(x) for x in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser") if shutil.which(x)), None)
+    exe = system_browser()
     if not exe:
-        sys.exit("Install Chrome or Chromium on the hub first.")
+        sys.exit("Install Chromium first: sudo pacman -S chromium")
     print("Sign in to Gemini in the window that opens, then close it.")
-    subprocess.call([exe, f"--user-data-dir={PROFILE}", GEMINI_URL])
+    subprocess.call([exe, f"--user-data-dir={PROFILE}", *BROWSER_ARGS[:1], GEMINI_URL])
 
 
 if __name__ == "__main__":
